@@ -17,8 +17,22 @@ MIN_LIFETIME = 60
 MAX_LIFETIME = 2592000
 ALGORITHMS = ("es256", "rs256")
 CHALLENGES = ("dns-01", "http-01")
-TOKEN = re.compile(r"^[A-Za-z0-9_=-]{22,64}$")
-DOMAIN = re.compile(r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$")
+TOKEN = re.compile(r"\A[A-Za-z0-9_-]{22,64}\Z")
+DOMAIN = re.compile(
+    r"\A[a-z0-9]([a-z0-9-]*[a-z0-9])?"
+    r"(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+\Z"
+)
+
+
+def _valid_identifier(value):
+    """A DNS identifier in lowercase domain shape.
+
+    One leftmost ``*.`` wildcard label is accepted syntactically; whether a
+    wildcard may proceed is decided from the compiled directory's flag.
+    """
+    if DOMAIN.match(value) is not None:
+        return True
+    return value.startswith("*.") and DOMAIN.match(value[2:]) is not None
 
 
 def _fail():
@@ -111,7 +125,9 @@ def compile_directory(document):
     issuer = _text(raw["issuer"], 96)
     if not issuer.startswith("CN="):
         _fail()
-    nonce = _int(raw["nonce_len"], 0, MAX_NONCE)
+    # A zero nonce length does not switch validation off: the directory pin
+    # requires the random length to lie within the closed [8, 32] band.
+    nonce = _int(raw["nonce_len"], MIN_NONCE, MAX_NONCE)
     algorithms = []
     for item in _items(raw["algorithms"], 1, len(ALGORITHMS)):
         if item not in ALGORITHMS or item in algorithms:
@@ -156,8 +172,7 @@ def accept_order(ready, order, now):
         if entry["type"] != "dns":
             _fail()
         value = _text(entry["value"], 96)
-        bare = value
-        if DOMAIN.match(bare) is None:
+        if not _valid_identifier(value):
             _fail()
         if value in names:
             _fail()
@@ -171,7 +186,8 @@ def accept_order(ready, order, now):
         _fail()
     retry = _int(body["retry"], 1, 10)
     stamp = _int(now, 0, 10 ** 9)
-    if stamp > expires:
+    # The deadline is inclusive: a stamp exactly on `expires` is expired.
+    if stamp >= expires:
         return _skip("order", "expired")
     state = dict(ready)
     state.update(
@@ -191,28 +207,25 @@ def accept_order(ready, order, now):
 
 
 def check_authz(ordered, authz):
-    """Require one valid authorization per ordered identifier, no more no less."""
+    """Require exactly one valid authorization per ordered identifier.
+
+    The authorization identifier set must equal the order identifier set:
+    a missing entry or an extra entry is a coverage skip, never an issuance.
+    A non-valid authorization is treated as pending.
+    """
     if ordered.get("state") != "ordered":
         return ordered
     seen = []
     for item in _items(authz, 1, MAX_IDENTIFIERS):
         entry = _exact(item, ("identifier", "status"))
         name = _text(entry["identifier"], 96)
-        if name not in ordered["identifiers"]:
-            _fail()
         if name in seen:
             _fail()
+        seen.append(name)
         if entry["status"] != "valid":
             return _skip("authz", "pending")
-        seen.append(name)
-    if not set(seen) <= set(ordered["identifiers"]):
-        return {
-            "state": "skipped",
-            "stage": "authz",
-            "stages": list(STAGES[:1]),
-            "allowed": False,
-            "reason": "coverage",
-        }
+    if set(seen) != set(ordered["identifiers"]):
+        return _skip("authz", "coverage")
     state = dict(ordered)
     state.update(
         {
@@ -256,19 +269,21 @@ def check_csr(challenged, csr):
     if challenged.get("state") != "challenged":
         return challenged
     body = _exact(csr, ("san", "algorithm", "signature", "common_name"))
-    if body["algorithm"] != "es256":
+    if body["algorithm"] not in challenged["algorithms"]:
         _fail()
     names = []
     for item in _items(body["san"], 1, MAX_IDENTIFIERS):
         value = _text(item, 96)
-        if DOMAIN.match(value) is None:
+        if not _valid_identifier(value):
             _fail()
         if value in names:
             _fail()
         names.append(value)
-    if not set(names) <= set(challenged["identifiers"]):
+    # The SAN set must equal the order identifier set exactly, not merely
+    # be a subset of it: a missing name is as invalid as an extra one.
+    if set(names) != set(challenged["identifiers"]):
         _fail()
-    if body["signature"] is False:
+    if body["signature"] is not True:
         _fail()
     common = _text(body["common_name"], 96, 0) if body["common_name"] else ""
     if common and common not in challenged["identifiers"]:
@@ -324,7 +339,7 @@ def issue_certificate(finalized, cert):
         _fail()
     if not_after - not_before > finalized["cert_lifetime"]:
         _fail()
-    if not_after > finalized["expires"] + 86400:
+    if not_after > finalized["expires"]:
         _fail()
     return {
         "state": "issued",
